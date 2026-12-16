@@ -4,12 +4,14 @@
 
 import { api, ENGINES, LANGUAGES, createClient, fetchBackends, saveBackends } from './api.js';
 import { ensureRenditions, activeRendition, renditionById, defaultRenditionId, chunkState, markChunk, isChunkDone, chapterDoneCount, migrateChunkStates } from './model.js';
-import { store, newId } from './store.js';
+import { position, restorePosition, findMatches, revealMatch } from './reading.js';
+import { inspectBackup, prepareRestore } from './backup.js';
+import { store, newId, restoreBooks } from './store.js';
 import { parseFile, parsePlainText, chunkBlocks, detectLanguage, extractNotes, looksLikeVerse, stripLineNumbers, stripForSpeech } from './parser.js';
 import { Player } from './player.js';
 import { Generator } from './generator.js';
 import { exportChapterWav, exportBookWav, downloadBlob, safeFilename } from './export.js';
-import { createZip, readZipEntries, readZipEntry } from './zip.js';
+import { createZip } from './zip.js';
 
 const APP_VERSION = '2026-11-14.3';
 window.__APP_VERSION__ = APP_VERSION;
@@ -22,6 +24,7 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 function setDrawer(open) {
   const sidebar = document.getElementById('sidebar');
   const backdrop = document.getElementById('sidebar-backdrop');
+  document.getElementById('btn-menu')?.setAttribute('aria-expanded', String(!!open));
   if (sidebar) sidebar.classList.toggle('open', !!open);
   if (backdrop) backdrop.classList.toggle('show', !!open);
   document.body.classList.toggle('drawer-open', !!open);
@@ -243,12 +246,24 @@ function applyTheme() {
   const id = THEME_ALIAS[raw] || (THEMES.some((t) => t.id === raw) ? raw : 'night');
   state.settings.theme = id;
   document.documentElement.dataset.theme = id;
+  try { localStorage.setItem('reader.theme', id); } catch { /* private browsing */ }
   const theme = THEMES.find((t) => t.id === id) || THEMES[5];
   $('meta[name="theme-color"]')?.setAttribute('content', theme.bg);
 }
 
+const fonts = { auto: '', song: 'SimSun, Songti SC, serif', hei: 'Microsoft YaHei, PingFang SC, sans-serif', kai: 'KaiTi, STKaiti, serif', system: 'system-ui, sans-serif' };
 function applyReadingMetrics() {
   const root = document.documentElement;
+  root.style.setProperty('--reader-width', (state.settings.width || 42) + 'rem');
+  root.style.setProperty('--reader-font', fonts[state.settings.font] || '');
+  root.classList.toggle('no-indent', state.settings.indent === false);
+  root.classList.toggle('justify', !!state.settings.justify);
+  document.body.classList.toggle('reading-only', !!state.settings.readOnly);
+  const btn = $('#btn-read');
+  if (btn) {
+    btn.textContent = state.settings.readOnly ? '退出专注' : '专注';
+    btn.setAttribute('aria-pressed', String(!!state.settings.readOnly));
+  }
   root.style.setProperty('--reader-line-height', String(state.settings.lineHeight || 2.0));
   root.style.setProperty('--reader-para-gap', String(state.settings.paraGap ?? 1.05) + 'em');
 }
@@ -263,6 +278,7 @@ function applyAutoNight() {
   const night = hour >= 19 || hour < 7;
   const id = night ? 'night' : (state.settings.theme || 'night');
   document.documentElement.dataset.theme = id;
+  try { localStorage.setItem('reader.theme', id); } catch { /* private browsing */ }
   const theme = THEMES.find((t) => t.id === id) || THEMES[5];
   $('meta[name="theme-color"]')?.setAttribute('content', theme.bg);
 }
@@ -355,6 +371,17 @@ function profileName(id) {
 /* 侧栏：书库 / 目录                                                    */
 /* ------------------------------------------------------------------ */
 
+const keyboardButton = {
+  role: 'button', tabindex: 0,
+  onkeydown(e) {
+    if (e.target !== e.currentTarget || !['Enter', ' '].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.click();
+  },
+};
+
+let libraryQuery = '';
 function renderLibrary() {
   const pane = $('#pane-library');
   pane.innerHTML = '';
@@ -363,23 +390,40 @@ function renderLibrary() {
       '书库还是空的。点击下方「导入书籍」，支持 .txt / .md / .epub，或直接粘贴文本。'));
     return;
   }
-  for (const book of state.books) {
-    const pct = book.totalChars ? Math.min(100, Math.round(((book.generatedChars || 0) / book.totalChars) * 100)) : 0;
-    const item = el('div', {
-      class: 'book-item' + (state.book?.id === book.id ? ' active' : ''),
-      onclick: () => openBook(book),
-    },
-      el('div', { class: 'book-cover' }, (book.title || '书').trim().slice(0, 1)),
-      el('div', { class: 'book-meta' },
-        el('div', { class: 'book-title' }, book.title || '未命名'),
-        el('div', { class: 'book-sub' },
-          el('span', {}, `${(book.chapterRefs || []).length} 章`),
-          el('span', {}, '·'),
-          el('span', {}, pct >= 100 ? '已全部配音' : `${pct}% 已配音`),
+  const filter = el('input', { type: 'search', class: 'input', 'aria-label': '筛选书名或作者', placeholder: '书名或作者', value: libraryQuery });
+  const order = el('select', { class: 'input', 'aria-label': '书库排序' },
+    ...[['recent','最近阅读'],['title','书名'],['created','最新导入']].map(([value, text]) => el('option', { value }, text)));
+  order.value = state.settings.order || 'recent';
+  const list = el('div');
+  pane.append(el('div', { class: 'library-filter' }, filter, order), list);
+  filter.oninput = () => { libraryQuery = filter.value; paint(); };
+  order.onchange = () => { state.settings.order = order.value; saveSettings().catch(writeError); paint(); };
+  paint();
+  function paint() {
+    list.replaceChildren();
+    const matches = state.books.filter(b => [b.title, b.author].join(' ').toLowerCase().includes(libraryQuery.trim().toLowerCase()));
+    matches.sort((a, b) => order.value === 'title' ? a.title.localeCompare(b.title, 'zh-CN')
+      : order.value === 'created' ? b.createdAt - a.createdAt : (b.lastReadAt || 0) - (a.lastReadAt || 0));
+    if (!matches.length) list.append(el('p', { class: 'muted' }, '没有匹配的书籍'));
+    for (const book of matches) {
+      const pct = book.totalChars ? Math.min(100, Math.round(((book.generatedChars || 0) / book.totalChars) * 100)) : 0;
+      const item = el('div', {
+        ...keyboardButton, class: 'book-item' + (state.book?.id === book.id ? ' active' : ''),
+        onclick: () => openBook(book),
+      },
+        el('div', { class: 'book-cover' }, (book.title || '书').trim().slice(0, 1)),
+        el('div', { class: 'book-meta' },
+          el('div', { class: 'book-title' }, book.title || '未命名'),
+          el('div', { class: 'book-sub' },
+            el('span', {}, `${(book.chapterRefs || []).length} 章`),
+            el('span', {}, '·'),
+            el('span', { class: 'book-reading' }, '已读 ' + Math.round((book.reading?.fraction || 0) * 100) + '%'),
+            el('span', { class: 'voice-count' }, pct >= 100 ? '已全部配音' : `${pct}% 已配音`),
+          )
         )
-      )
-    );
-    pane.append(item);
+      );
+      list.append(item);
+    }
   }
 }
 
@@ -399,7 +443,7 @@ function ensureTocSearch() {
   if (tocSearchBar && tocSearchBookId === state.book?.id) return tocSearchBar;
   tocSearchBookId = state.book?.id;
   const input = el('input', {
-    class: 'input search-input',
+    'aria-label': '搜索全文', class: 'input search-input',
     placeholder: '搜索全文…（Esc 清除）',
     value: state.searchQuery || '',
     oninput: (e) => {
@@ -425,38 +469,26 @@ function ensureTocSearch() {
 }
 
 function clearSearch() {
+  clearTimeout(searchTimer);
+  searchVersion++;
   state.searchQuery = '';
   state.searchResults = null;
   if (tocSearchBar?._input) tocSearchBar._input.value = '';
   renderToc();
 }
 
-async function runSearch(query) {
+let searchVersion = 0;
+async function runSearch(query, limit = 120) {
+  const version = ++searchVersion;
   const q = query.trim();
   if (!q || !state.book) { renderToc(); return; }
-  const chapters = await store.chaptersOf(state.book.id);
-  const results = [];
-  for (const ch of chapters) {
-    for (let bi = 0; bi < ch.blocks.length && results.length < 120; bi++) {
-      const b = ch.blocks[bi];
-      if (b.type !== 'p' && b.type !== 'h') continue;
-      const at = b.text.indexOf(q);
-      if (at < 0) continue;
-      const chunkIndex = (ch.chunks || []).findIndex((c) => (c.segs || [{ b: c.b }]).some((s) => s.b === bi));
-      const from = Math.max(0, at - 18);
-      results.push({
-        chapterId: ch.id,
-        chapterTitle: ch.title,
-        chunkIndex: Math.max(0, chunkIndex),
-        before: b.text.slice(from, at),
-        hit: q,
-        after: b.text.slice(at + q.length, at + q.length + 40),
-      });
-      if (results.length >= 120) break;
-    }
-    if (results.length >= 120) break;
-  }
-  state.searchResults = { query: q, results };
+  const id = state.book.id;
+  const chapters = await store.chaptersOf(id);
+  if (version !== searchVersion || id !== state.book?.id || state.searchQuery.trim() !== q) return;
+  const results = findMatches(chapters, q, limit + 1);
+  const more = results.length > limit;
+  if (more) results.pop();
+  state.searchResults = { query: q, results, more };
   renderSearchResults(results, q);
 }
 
@@ -475,10 +507,10 @@ function renderSearchResults(results, query) {
   }
   for (const r of results) {
     pane.append(el('div', {
-      class: 'search-result',
+      ...keyboardButton, class: 'search-result',
       onclick: async () => {
         await openChapter(r.chapterId, { pause: true });
-        scrollToChunk(r.chunkIndex);
+        revealMatch($('#reader [data-block="' + r.block + '"]'), r);
       },
     },
       el('div', { class: 'sr-chapter' }, r.chapterTitle),
@@ -489,6 +521,8 @@ function renderSearchResults(results, query) {
       )
     ));
   }
+  if (state.searchResults?.more) pane.append(el('button', { class: 'btn sm',
+    onclick: () => runSearch(query, results.length + 120) }, '显示更多匹配'));
 }
 
 function renderToc() {
@@ -555,7 +589,7 @@ function renderToc() {
     const status = chapterStatus(ref);
     const isSel = selected.has(ref.id);
     const row = el('div', {
-      class: 'toc-item' + (state.chapter?.id === ref.id ? ' active' : '') + (isSel ? ' selected' : ''),
+      ...keyboardButton, class: 'toc-item' + (state.chapter?.id === ref.id ? ' active' : '') + (isSel ? ' selected' : ''),
       onclick: () => {
         if (state.tocSelect) {
           if (selected.has(ref.id)) selected.delete(ref.id);
@@ -622,7 +656,7 @@ function syncChapterRef(chapter) {
   ref.chars = chapter.blocks.reduce((a, b) => a + b.text.length, 0);
   state.book.generatedChars = (state.book.chapterRefs || []).reduce(
     (a, r) => a + (r.total ? Math.round((r.chars || 0) * ((r.done || 0) / r.total)) : 0), 0);
-  store.put('books', state.book).catch(() => {});
+  store.put('books', state.book).catch(writeError);
   renderLibrary();
   if ($('#pane-toc').classList.contains('hidden') === false) renderToc();
 }
@@ -834,6 +868,7 @@ async function promptStaleChunks(chapter, { force = false } = {}) {
 }
 
 function showEmptyReader() {
+  if ($('#read-progress')) $('#read-progress').textContent = '';
   const reader = $('#reader');
   reader.innerHTML = '';
   reader.append(el('div', { class: 'empty-state' },
@@ -889,7 +924,7 @@ function renderReader() {
     )
   ));
 
-  const body = el('div', { class: 'read-body' });
+  const body = el('div', { class: 'read-body' + (chapter.verse ? ' verse' : '') });
   const byBlock = new Map();
   chapter.chunks.forEach((c, ci) => {
     const segs = c.segs || [{ b: c.b ?? 0, from: 0, to: (chapter.blocks[c.b ?? 0]?.text || '').length }];
@@ -906,10 +941,10 @@ function renderReader() {
       return;
     }
     if (block.type === 'h') {
-      body.append(el('h3', { class: 'block-h' }, block.text));
+      body.append(el('h3', { class: 'block-h', dataset: { block: bi } }, block.text));
       return;
     }
-    const p = el('p');
+    const p = el('p', { dataset: { block: bi } });
     if (/^[「『“"（(]/.test(block.text.trim())) p.classList.add('no-indent');
     const segs = byBlock.get(bi) || [];
     if (!segs.length) {
@@ -949,6 +984,10 @@ function renderReader() {
   });
 
   reader.append(body);
+  const idx = state.book.chapterRefs.findIndex(r => r.id === chapter.id);
+  reader.append(el('nav', { class: 'read-nav', 'aria-label': '章节导航' },
+    el('button', { class: 'btn', disabled: idx <= 0, onclick: () => goPrevChapter(false) }, '上一章'),
+    el('button', { class: 'btn', disabled: idx + 1 >= state.book.chapterRefs.length, onclick: () => goNextChapter(false) }, '下一章')));
 }
 
 /** 把一段原文写进 span，并在脚注位置插入可点击的角标 */
@@ -1040,10 +1079,9 @@ function renderNotes() {
         el('button', {
           class: 'btn ghost sm mark-del',
           title: '删除',
-          onclick: (e) => {
+          onclick: async (e) => {
             e.stopPropagation();
-            state.book.marks = marksOf(state.book).filter((x) => x.id !== m.id);
-            store.put('books', state.book).catch(() => {});
+            if (!await removeMark(m.id)) return;
             renderReader(); renderNotes();
           },
         }, '✕')
@@ -1117,6 +1155,10 @@ function openChunkMenu(x, y, ci) {
   const chapter = state.chapter;
   const chunk = chapter?.chunks?.[ci];
   if (!chunk) return;
+  if (state.settings.readOnly) return showContextMenu(x, y, [
+    { label: '添加书签', action: () => addMark('bookmark', ci) },
+    { label: '写批注…', action: () => addMark('note', ci) },
+  ]);
   const hasAudio = isChunkDone(chunk, ridNow());
   showContextMenu(x, y, [
     { label: '从这一段播放', action: () => onChunkClick(ci) },
@@ -1157,6 +1199,14 @@ function marksInChapter(chapter) {
   return marksOf(state.book).filter((m) => m.chapterId === chapter?.id);
 }
 
+async function removeMark(id) {
+  const book = state.book;
+  const prior = marksOf(book);
+  book.marks = prior.filter(mark => mark.id !== id);
+  try { await store.put('books', book); return true; }
+  catch (err) { book.marks = prior; writeError(err); return false; }
+}
+
 async function addMark(kind, chunkIndex) {
   const chapter = state.chapter;
   if (!chapter || !state.book) return;
@@ -1175,7 +1225,8 @@ async function addMark(kind, chunkIndex) {
       excerpt: chunk.text.slice(0, 60),
       createdAt: Date.now(),
     });
-    await store.put('books', state.book).catch(() => {});
+    try { await store.put('books', state.book); }
+    catch (err) { state.book.marks.pop(); writeError(err); return; }
     renderReader();
     renderNotes();
     toast('已添加书签', 'ok');
@@ -1200,8 +1251,7 @@ function openNoteDialog(chapter, chunkIndex) {
       existing ? el('button', {
         class: 'btn danger',
         onclick: async () => {
-          state.book.marks = marksOf(state.book).filter((m) => m.id !== existing.id);
-          await store.put('books', state.book).catch(() => {});
+          if (!await removeMark(existing.id)) return;
           modal.close();
           renderReader(); renderNotes();
           toast('已删除批注');
@@ -1214,6 +1264,7 @@ function openNoteDialog(chapter, chunkIndex) {
         onclick: async () => {
           const note = textarea.value.trim();
           if (!note) { toast('批注不能为空', 'err'); return; }
+          const oldNote = existing?.note;
           if (existing) existing.note = note;
           else {
             marksOf(state.book).push({
@@ -1227,7 +1278,13 @@ function openNoteDialog(chapter, chunkIndex) {
               createdAt: Date.now(),
             });
           }
-          await store.put('books', state.book).catch(() => {});
+          try { await store.put('books', state.book); }
+          catch (err) {
+            if (existing) existing.note = oldNote;
+            else state.book.marks.pop();
+            writeError(err);
+            return;
+          }
           modal.close();
           renderReader(); renderNotes();
           toast('已保存批注', 'ok');
@@ -1255,6 +1312,7 @@ function scrollToChunk(chunkIndex) {
 }
 
 function onChunkClick(i) {
+  if (state.settings.readOnly || window.getSelection?.()?.toString()) return;
   const hasAudio = state.chapterRows.some((r) => Number(r.key.split(':').pop()) === i);
   if (!hasAudio) {
     toast('这一段还没有音频，先点「生成本章」');
@@ -1276,7 +1334,7 @@ function highlightChunk(chunkIndex) {
   }
   highlightNotesForChunk(chunkIndex);
 
-  if (state.settings.autoScroll === false) return;
+  if (state.settings.autoScroll === false || player.state !== 'playing') return;
   const node = $(`.chunk[data-i="${chunkIndex}"]`);
   if (!node) return;
 
@@ -1298,6 +1356,9 @@ function highlightChunk(chunkIndex) {
 /* ------------------------------------------------------------------ */
 
 async function openBook(book, opts = {}) {
+  await flushPosition();
+  clearTimeout(searchTimer);
+  searchVersion++;
   closeDrawer();
   const full = await store.getBook(book.id);
   if (!full) return;
@@ -1307,13 +1368,16 @@ async function openBook(book, opts = {}) {
     tocSearchBar = null;
   }
   state.book = full;
+  full.lastReadAt = Date.now();
+  const entry = state.books.find(b => b.id === full.id);
+  if (entry) entry.lastReadAt = full.lastReadAt;
   state.book.chapterRefs = full.chapterRefs || [];
 
   // 老书没有音色版本：按当前设置补一个默认版本
   const before = JSON.stringify({ r: full.renditions, a: full.activeRenditionId });
   ensureRenditions(full, voiceOfRendition(null));
   if (JSON.stringify({ r: full.renditions, a: full.activeRenditionId }) !== before) {
-    await store.put('books', full).catch(() => {});
+    await store.put('books', full).catch(writeError);
   }
   state.renditionId = full.activeRenditionId;
 
@@ -1322,7 +1386,7 @@ async function openBook(book, opts = {}) {
   renderToc();
   const targetId = opts.chapterId || full.lastChapterId || full.chapterRefs?.[0]?.id;
   if (targetId) {
-    await openChapter(targetId, { chunk: opts.chunk, pause: true });
+    await openChapter(targetId, { chunk: opts.chunk, pause: true, opening: true });
   } else {
     showEmptyReader();
   }
@@ -1332,8 +1396,12 @@ async function openBook(book, opts = {}) {
 
 async function openChapter(chapterId, opts = {}) {
   closeDrawer();
+  if (!opts.opening) await flushPosition();
   const chapter = await store.getChapter(chapterId);
-  if (!chapter) return;
+  if (!chapter || chapter.bookId !== state.book?.id) return;
+  const resume = state.book.playback?.[ridNow() + ':' + chapter.id];
+  const legacy = opts.opening && !state.book.playback && chapter.id === state.book.lastChapterId;
+  const saved = resume?.chapterId === chapter.id ? resume : legacy ? { time: state.book.lastTime, chunk: state.book.lastChunk } : null;
 
   // 旧版本生成的音频 key 是「章节:段号」，没有版本信息 —— 统一认领到默认音色版本
   const baseRid = defaultRenditionId(state.book);
@@ -1352,7 +1420,7 @@ async function openChapter(chapterId, opts = {}) {
 
   $('#reader-scroll').scrollTop = 0;
 
-  const startChunk = opts.chunk ?? 0;
+  const startChunk = opts.chunk ?? (opts.autoplay ? 0 : saved?.chunk ?? 0);
   if (state.chapterRows.length) {
     await player.loadChapter({
       book: state.book,
@@ -1367,8 +1435,12 @@ async function openChapter(chapterId, opts = {}) {
     updateNowPlayingEmpty();
   }
   if (state.book) {
+    if (!opts.autoplay && opts.chunk == null && saved?.time > 0 && player.tracks.length) await player.seek(saved.time);
     state.book.lastChapterId = chapter.id;
-    store.put('books', state.book).catch(() => {});
+    state.book.lastReadAt = Date.now();
+    restorePosition($('#reader-scroll'), chapter, opts.autoplay ? null : state.book.reading);
+    updateReading();
+    await store.savePosition(state.book).catch(writeError);
   }
   updateChapterButtons();
 
@@ -1997,6 +2069,7 @@ async function generateSelectedChapters() {
 }
 
 function canGenerate({ allowBusy = false } = {}) {
+  if (restoring) return false;
   if (state.generating && !allowBusy) { toast('已有生成任务在进行中'); return false; }
 
   // 本机没开 Voicebox 也没关系，只要局域网里有节点能用
@@ -2179,7 +2252,7 @@ async function refreshAllChapterRefs() {
     genChars += ch.chunks.reduce((a, c) => a + (isChunkDone(c, rid) ? c.text.length : 0), 0);
   }
   state.book.generatedChars = genChars;
-  await store.put('books', state.book).catch(() => {});
+  await store.put('books', state.book).catch(writeError);
   renderLibrary();
   renderToc();
 }
@@ -2279,8 +2352,7 @@ async function importParsed(parsed, meta = {}) {
     lastChapterId: chapterRecords[0]?.id || null,
   };
 
-  await store.put('books', book);
-  for (const c of chapterRecords) await store.put('chapters', c);
+  await restoreBooks({ books: [book], chapters: chapterRecords, audio: [] });
 
   state.books = [book, ...state.books];
   renderLibrary();
@@ -2403,16 +2475,56 @@ function openImportModal() {
 /* 数据备份与迁移                                                      */
 /* ------------------------------------------------------------------ */
 
-async function exportLibrary() {
-  const books = await store.all('books');
+async function exportLibrary(single = false, textOnly = false) {
+  try { await buildBackup(single, textOnly); }
+  catch (err) { toast('导出失败：' + err.message, 'err'); }
+  finally { const btn = $('#btn-export-library'); if (btn) btn.textContent = '导出备份'; }
+}
+
+function readingPreferences(settings) {
+  const allowed = {
+    theme: THEMES.map(t => t.id), font: Object.keys(fonts), order: ['recent','title','created'],
+    fontSize: [15, 26], width: [28, 72], lineHeight: [1.4, 2.8], paraGap: [0.2, 2],
+    indent: null, justify: null, autoNight: null, readOnly: null,
+  };
+  return Object.fromEntries(Object.entries(allowed).flatMap(([key, rule]) => {
+    const value = settings[key];
+    const ok = !rule ? typeof value === 'boolean' : typeof rule[0] === 'number'
+      ? Number.isFinite(value) && value >= rule[0] && value <= rule[1] : rule.includes(value);
+    return ok ? [[key, value]] : [];
+  }));
+}
+
+async function buildBackup(single, textOnly) {
+  await flushPosition();
+  const id = single && state.book?.id;
+  if (single && !id) return toast('请先打开一本书');
+  const books = id ? [await store.getBook(id)] : await store.all('books');
   if (!books.length) { toast('书库是空的'); return; }
-  const chapters = await store.all('chapters');
-  const audioRows = await store.all('audio');
+  const chapters = id ? await store.chaptersOf(id) : await store.all('chapters');
+  const audioRows = textOnly ? [] : id ? await store.allBy('audio', 'bookId', id) : await store.all('audio');
+  if (textOnly) {
+    for (const b of books) {
+      b.generatedChars = 0;
+      b.playback = {};
+      delete b.lastTime;
+      delete b.lastChunk;
+      for (const ref of b.chapterRefs) ref.done = 0;
+    }
+    for (const ch of chapters) {
+      ch.doneCount = 0;
+      for (const c of ch.chunks) {
+        for (const k of ['audio','status','dur','meta','genId','err']) delete c[k];
+      }
+    }
+  }
 
   const totalBytes = audioRows.reduce((n, r) => n + (r.size || r.blob?.size || 0), 0);
+  const preferences = el('input', { type: 'checkbox' });
   const ok = await confirmDialog({
     title: '导出书库备份',
-    message: `将打包 ${books.length} 本书、${chapters.length} 章、${audioRows.length} 段音频（约 ${fmtBytes(totalBytes)}）。\n\n备份包含书籍文字、笔记、进度和全部音频，可在别的电脑/浏览器导入。`,
+    extra: el('label', {}, preferences, ' 附带阅读排版与主题设置'),
+    message: `将打包 ${books.length} 本书、${chapters.length} 章、${audioRows.length} 段音频（约 ${fmtBytes(totalBytes)}）。\n\n备份包含书籍文字、笔记、阅读进度${textOnly ? '，不含音频' : '和音频'}。`,
     confirmText: '开始导出',
   });
   if (!ok) return;
@@ -2421,6 +2533,7 @@ async function exportLibrary() {
     app: 'audiobook-reader',
     version: 1,
     exportedAt: Date.now(),
+    preferences: preferences.checked ? readingPreferences(state.settings) : undefined,
     books,
     chapters,
     audio: audioRows.map((row, i) => ({
@@ -2448,7 +2561,8 @@ async function exportLibrary() {
     },
   });
   const stamp = new Date().toISOString().slice(0, 10);
-  downloadBlob(zip, `有声书备份-${stamp}.zip`);
+  downloadBlob(zip, `有声书备份-${single ? '单本-' : ''}${textOnly ? '文字-' : ''}${stamp}.zip`);
+  await store.kvSet('lastExport', new Date().toLocaleString() + (single ? ' · 单本' : ' · 整库') + (textOnly ? ' · 文字' : ''));
   const btn = document.getElementById('btn-export-library');
   if (btn) btn.textContent = '导出备份';
   toast(`备份已导出（${fmtBytes(zip.size)}）`, 'ok');
@@ -2547,55 +2661,71 @@ async function compressExistingAudio() {
     : '没有可压缩的音频', savedCount ? 'ok' : '');
 }
 
+let restoring = false;
 async function importLibrary(file) {
-  if (!file) return;
-  const ok = await confirmDialog({
-    title: '导入书库备份',
-    message: '备份里同 ID 的书籍会覆盖当前已有的同名书（其余书不受影响）。\n导入期间请不要关闭页面。',
-    confirmText: '开始导入',
-  });
-  if (!ok) return;
-
+  if (!file || restoring) return;
+  await flushPosition();
+  let committed = false;
   try {
-    const buf = await file.arrayBuffer();
-    const zip = readZipEntries(buf);
-    const mEntry = zip.entries.get('manifest.json');
-    if (!mEntry) throw new Error('不是本应用的备份（缺少 manifest.json）');
-    const manifest = JSON.parse(new TextDecoder().decode(await readZipEntry(zip, mEntry)));
-    if (manifest.app !== 'audiobook-reader') throw new Error('备份格式不匹配');
-
-    for (const book of manifest.books || []) {
-      if (await store.getBook(book.id)) await store.deleteBook(book.id);
-      await store.put('books', book);
+    const data = await inspectBackup(file);
+    const ids = new Set(await store.allKeys('books'));
+    const conflicts = new Set(data.books.filter(b => ids.has(b.id)).map(b => b.id));
+    const mode = el('select', { class: 'input', 'aria-label': '同 ID 书籍处理方式' },
+      el('option', { value: 'skip' }, '跳过同 ID 书籍'),
+      el('option', { value: 'copy' }, '另存副本'),
+      el('option', { value: 'overwrite' }, '覆盖原书及其笔记和音频'));
+    const preferences = el('input', { type: 'checkbox' });
+    const quota = await store.estimateUsage().catch(() => null);
+    const space = quota ? '浏览器预计剩余 ' + fmtBytes(Math.max(0, quota.quota - quota.usage)) + '。' : '';
+    const ok = await confirmDialog({
+      title: '导入书库备份',
+      message: `新增 ${data.books.length - conflicts.size} 本，同 ID ${conflicts.size} 本，音频 ${data.audio.length} 段。解压约 ${fmtBytes(data.size)}。${space}\n` +
+        data.books.filter(b => conflicts.has(b.id)).map(b => b.title).join('、'),
+      extra: el('div', { class: 'field' }, conflicts.size ? mode : null,
+        data.preferences ? el('label', {}, preferences, ' 同时恢复阅读排版与主题') : null), confirmText: '开始导入',
+    });
+    if (!ok || restoring) return;
+    if (generator.running || compressAudioRunning || state.generating || state.genQueue.length) return toast('请先停止生成和压缩任务', 'err');
+    if (mode.value === 'overwrite' && conflicts.size && !await confirmDialog({
+      title: '确认覆盖', message: '同 ID 的旧书、批注和音频将被备份替换。请确认已导出需要保留的内容。',
+      confirmText: '覆盖原书', danger: true,
+    })) return;
+    restoring = true;
+    const panel = document.createElement('dialog');
+    panel.className = 'restore-busy';
+    panel.textContent = '正在校验并恢复，请勿关闭页面…';
+    document.body.append(panel);
+    panel.oncancel = e => e.preventDefault();
+    panel.showModal?.();
+    const rows = await prepareRestore(data, conflicts, mode.value);
+    if (!rows.books.length) return toast('已跳过全部同 ID 书籍');
+    const current = state.book?.id;
+    const replace = rows.books.some(b => b.id === current);
+    await restoreBooks(rows, mode.value === 'overwrite');
+    committed = true;
+    if (replace || preferences.checked) $('#btn-export-library')?.closest('.modal')?.querySelector('.modal-head button')?.click();
+    if (replace) {
+      player.clear();
+      state.book = state.chapter = null;
+      state.searchResults = null;
+      state.searchQuery = '';
+      tocSearchBar = null;
     }
-    for (const ch of manifest.chapters || []) await store.put('chapters', ch);
-
-    let restored = 0;
-    for (const item of manifest.audio || []) {
-      const entry = zip.entries.get(item.file);
-      if (!entry) continue;
-      const bytes = await readZipEntry(zip, entry);
-      await store.put('audio', {
-        key: item.key,
-        chapterId: item.chapterId,
-        bookId: item.bookId,
-        renditionId: item.renditionId || undefined,
-        index: item.index,
-        blob: new Blob([bytes], { type: item.mime || 'audio/wav' }),
-        mime: item.mime || 'audio/wav',
-        dur: item.dur || 0,
-        size: bytes.length,
-        createdAt: Date.now(),
-      });
-      restored++;
+    if (preferences.checked) {
+      Object.assign(state.settings, readingPreferences(data.preferences));
+      await saveSettings().catch(writeError);
+      applyAutoNight(); applyReadingMetrics(); applyFontSize();
     }
-
     state.books = await store.listBooks();
+    if (replace) await openBook({ id: current });
     renderLibrary();
     renderToc();
-    toast(`已导入 ${(manifest.books || []).length} 本书、${restored} 段音频`, 'ok');
+    toast(`已导入 ${rows.books.length} 本，跳过 ${data.books.length - rows.books.length} 本，恢复 ${rows.audio.length} 段音频`, 'ok');
   } catch (err) {
-    toast('导入失败：' + err.message, 'err');
+    toast((committed ? '已写入，请刷新页面：' : '导入失败，原书保留：') + err.message, 'err');
+  } finally {
+    restoring = false;
+    document.querySelector('.restore-busy')?.remove();
   }
 }
 
@@ -2690,6 +2820,8 @@ function renderBackendsEditor() {
 }
 
 function openSettingsModal() {
+  const initialPosition = updateReading();
+  const initialChapter = state.chapter;
   // 有书打开时，这里的音色设置编辑的是「当前音色版本」；没有书时作为新书默认值
   const curRendition = activeRendition(state.book);
   const voice = voiceOfRendition(curRendition);
@@ -2708,6 +2840,14 @@ function openSettingsModal() {
   const langSelect = el('select', { class: 'select' }, ...langOptions);
   const maxCharsInput = el('input', { class: 'input', type: 'number', min: '100', max: '800', step: '10', value: String(state.settings.maxChars) });
   const instructInput = el('input', { class: 'input', value: state.settings.instruct || '', placeholder: '例如：用温柔低沉的旁白语气朗读（可留空）' });
+  const family = el('select', { class: 'input', 'aria-label': '正文字体' },
+    ...Object.keys(fonts).map((value, i) => el('option', { value }, ['默认','宋体','黑体','楷体','系统字体'][i])));
+  family.value = state.settings.font || 'auto';
+  const width = el('input', { type: 'range', 'aria-label': '版心宽度', min: 28, max: 72, value: state.settings.width || 42 });
+  const widthLabel = el('label', {}, '版心宽度 · ' + width.value + ' rem');
+  width.oninput = () => { widthLabel.textContent = '版心宽度 · ' + width.value + ' rem'; };
+  const indent = el('input', { type: 'checkbox', checked: state.settings.indent !== false });
+  const justify = el('input', { type: 'checkbox', checked: state.settings.justify });
   const fontInput = el('input', { type: 'range', min: '15', max: '26', step: '1', value: String(state.settings.fontSize) });
   const compressInput = el('input', { type: 'checkbox', checked: state.settings.compressAudio !== false });
   const autoNightInput = el('input', { type: 'checkbox', checked: !!state.settings.autoNight });
@@ -2760,14 +2900,18 @@ function openSettingsModal() {
   };
 
   const usage = el('div', { class: 'hint' }, '正在统计本地占用…');
-  store.estimateUsage().then((u) => {
-    if (!u) { usage.textContent = ''; return; }
-    usage.textContent = `本地音频与书籍已占用 ${fmtBytes(u.usage)}${u.quota ? ` / 可用 ${fmtBytes(u.quota)}` : ''}`;
-  });
+  Promise.all([store.estimateUsage(), store.kvGet('lastExport'), store.all('audio')]).then(([u, last, rows]) => {
+    const bytes = rows.reduce((n, r) => n + (r.blob?.size || 0), 0);
+    usage.textContent = `书库 ${state.books.length} 本 · 音频 ${fmtBytes(bytes)} · ` +
+      (u ? `站点已用 ${fmtBytes(u.usage)} · 预计剩余 ${fmtBytes(Math.max(0, u.quota - u.usage))}` : '浏览器未提供配额') +
+      ` · 最近发起导出 ${last || '暂无记录'} · 离线缓存 ${document.documentElement.dataset.offline || '尚未就绪'}`;
+  }).catch(() => { usage.textContent = '暂时无法统计空间'; });
 
   let saved = false;
   const voiceBefore = { ...voiceOfRendition(activeRendition(state.book)) };
   const body = el('div', { class: 'modal-body' },
+    el('details', { class: 'voice-options', open: !state.settings.readOnly },
+    el('summary', {}, '语音与生成设置'),
     el('div', { class: 'row' },
       el('div', { class: 'field' }, el('label', {}, curRendition ? `音色（当前版本：${curRendition.name}）` : '音色（新书默认）'), profileSelect,
         el('div', { class: 'hint' }, curRendition
@@ -2790,8 +2934,12 @@ function openSettingsModal() {
       el('div', { class: 'field' }, el('label', {}, '风格提示（可选）'), instructInput),
     ),
     el('div', { class: 'field' }, el('label', {}, '语音服务节点（可多台并行）'), renderBackendsEditor(),
-      el('div', { class: 'hint' }, '勾选的节点会同时参与生成：任务按段落分发，谁空闲谁取，两台机器基本能快一倍')),
+      el('div', { class: 'hint' }, '勾选的节点会同时参与生成：任务按段落分发，谁空闲谁取，两台机器基本能快一倍'))),
     el('div', { class: 'field' }, el('label', {}, '阅读主题'), themeGrid),
+    el('div', { class: 'row' },
+      el('div', { class: 'field' }, el('label', {}, '正文字体'), family),
+      el('div', { class: 'field' }, widthLabel, width)),
+    el('div', { class: 'row' }, el('label', {}, indent, ' 首行缩进'), el('label', {}, justify, ' 两端对齐')),
     el('div', { class: 'field' }, el('label', {}, '正文字号'), fontInput,
       el('div', { class: 'hint' }, '拖动后立即生效，保存后会记住')),
     el('div', { class: 'field' }, el('label', {}, '行距与段距'),
@@ -2833,6 +2981,9 @@ function openSettingsModal() {
       el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' },
         el('button', { class: 'btn sm', id: 'btn-export-library', onclick: () => exportLibrary() }, '导出备份'),
         el('button', { class: 'btn sm', onclick: () => document.getElementById('import-file').click() }, '导入备份'),
+        el('button', { class: 'btn sm', disabled: !state.book, onclick: () => exportLibrary(true) }, '导出当前书'),
+        el('button', { class: 'btn sm', disabled: !state.book, onclick: () => exportLibrary(true, true) }, '当前书文字与笔记'),
+        el('button', { class: 'btn sm', onclick: () => exportLibrary(false, true) }, '整库文字与笔记'),
         el('button', { class: 'btn sm', id: 'btn-compress-audio', onclick: () => compressExistingAudio() }, '压缩已有音频'),
       ),
       el('div', { class: 'hint', id: 'compress-hint' },
@@ -2847,7 +2998,11 @@ function openSettingsModal() {
   const modal = showModal({
     title: '设置',
     body,
-    onClose: () => { if (!saved) applyTheme(); },
+    onClose: () => {
+      if (saved) return;
+      applyAutoNight(); applyFontSize(); applyReadingMetrics();
+      if (initialPosition && state.chapter === initialChapter) restorePosition($('#reader-scroll'), initialChapter, initialPosition);
+    },
     footer: [
       el('button', {
         class: 'btn danger',
@@ -2876,14 +3031,14 @@ function openSettingsModal() {
         class: 'btn primary',
         onclick: async () => {
           const newVoice = {
-            profileId: profileSelect.value,
+            profileId: profileSelect.value || voice.profileId,
             engine: engineSelect.value,
             modelSize: sizeSelect.value === '' ? voice.modelSize : sizeSelect.value,
             language: langSelect.value,
           };
           if (curRendition) {
             Object.assign(curRendition, newVoice);
-            await store.put('books', state.book).catch(() => {});
+            await store.put('books', state.book).catch(writeError);
             renderRenditionButton();
             renderTopbar();
           }
@@ -2891,6 +3046,8 @@ function openSettingsModal() {
           state.settings.maxChars = Math.max(100, Math.min(800, Number(maxCharsInput.value) || 220));
           state.settings.instruct = instructInput.value.trim();
           state.settings.theme = pendingTheme;
+          const anchor = initialChapter === state.chapter ? initialPosition : updateReading();
+          Object.assign(state.settings, { font: family.value, width: Number(width.value), indent: indent.checked, justify: justify.checked });
           state.settings.fontSize = Number(fontInput.value) || 19;
           state.settings.compressAudio = compressInput.checked;
           state.settings.autoNight = autoNightInput.checked;
@@ -2899,10 +3056,10 @@ function openSettingsModal() {
           state.settings.highlightFollow = followHighlightInput.checked;
           state.settings.autoScroll = autoScrollInput.checked;
           state.settings.followPosition = Number(followPosInput.value) || 80;
+          try { await saveSettings(); } catch (err) { writeError(err); return; }
           saved = true;
-          await saveSettings();
           applyTheme(); applyAutoNight(); applyFontSize(); applyReadingMetrics(); renderTopbar();
-          if (state.chapter) { state.chapterRows = await store.audioOfRendition(state.chapter.id, ridNow()); renderReader(); }
+          if (state.chapter) { state.chapterRows = await store.audioOfRendition(state.chapter.id, ridNow()); renderReader(); restorePosition($('#reader-scroll'), state.chapter, anchor); updateReading(); }
           modal.close();
           toast('设置已保存', 'ok');
           if (curRendition && JSON.stringify(newVoice) !== JSON.stringify(voiceBefore)) {
@@ -2926,20 +3083,34 @@ function openSettingsModal() {
 function showModal({ title, body, footer = [], wide = false, onClose }) {
   const backdrop = el('div', { class: 'modal-backdrop' });
   const modal = el('div', { class: 'modal', style: wide ? 'width:min(880px,100%)' : '' });
+  const previous = document.activeElement;
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  modal.setAttribute('aria-label', title);
   const close = () => {
+    if (!backdrop.isConnected) return;
     backdrop.remove();
+    previous?.focus?.();
     document.removeEventListener('keydown', onKey, true);
     onClose?.();
   };
   const onKey = (e) => {
-    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    if ($$('.modal-backdrop').at(-1) !== backdrop) return;
+    if (e.key === 'Tab') {
+      const items = [...modal.querySelectorAll('button,input,textarea,select,[tabindex="0"]')].filter(n => !n.disabled && n.getClientRects().length);
+      const first = items[0], last = items.at(-1);
+      if (first && document.activeElement === (e.shiftKey ? first : last)) {
+        e.preventDefault(); (e.shiftKey ? last : first).focus();
+      }
+    }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); }
   };
   document.addEventListener('keydown', onKey, true);
 
   modal.append(
     el('div', { class: 'modal-head' },
       el('h2', {}, title),
-      el('button', { class: 'btn ghost sm', onclick: close }, '✕')
+      el('button', { class: 'btn ghost sm', 'aria-label': '关闭弹窗', onclick: close }, '✕')
     ),
     body,
     footer.length ? el('div', { class: 'modal-foot' }, ...footer) : null
@@ -2947,6 +3118,7 @@ function showModal({ title, body, footer = [], wide = false, onClose }) {
   backdrop.append(modal);
   backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) close(); });
   document.body.append(backdrop);
+  modal.querySelector('button')?.focus();
   return { close, modal };
 }
 
@@ -2992,11 +3164,12 @@ function showContextMenu(x, y, items) {
   };
 }
 
-function confirmDialog({ title, message, confirmText = '确定', danger = false }) {
+function confirmDialog({ title, message, extra = null, confirmText = '确定', danger = false }) {
   return new Promise((resolve) => {
     const modal = showModal({
       title,
-      body: el('div', { class: 'modal-body' }, el('p', { style: 'margin:0;line-height:1.8;white-space:pre-wrap' }, message)),
+      body: el('div', { class: 'modal-body' }, el('p', { style: 'margin:0;line-height:1.8;white-space:pre-wrap' }, message), extra),
+      onClose: () => queueMicrotask(() => resolve(false)),
       footer: [
         el('button', { class: 'btn', onclick: () => { modal.close(); resolve(false); } }, '取消'),
         el('button', { class: `btn ${danger ? 'danger' : 'primary'}`, onclick: () => { modal.close(); resolve(true); } }, confirmText),
@@ -3034,7 +3207,7 @@ function openHelpModal() {
       el('div', { class: 'hint', style: 'font-family:ui-monospace,monospace;opacity:.7' },
         `前端版本 ${APP_VERSION}｜界面提示异常时多半缓存了旧版本，按 Ctrl+Shift+R 强制刷新`)
     ),
-    footer: [el('button', { class: 'btn primary', onclick: () => $$('.modal-backdrop').forEach((n) => n.remove()) }, '知道了')],
+    footer: [el('button', { class: 'btn primary', onclick: e => e.target.closest('.modal').querySelector('.modal-head button').click() }, '知道了')],
   });
 }
 
@@ -3187,7 +3360,7 @@ async function switchRendition(rid) {
   if (!renditionById(state.book, rid)) return;
   state.book.activeRenditionId = rid;
   state.renditionId = rid;
-  await store.put('books', state.book).catch(() => {});
+  await store.put('books', state.book).catch(writeError);
   renderRenditionButton();
   renderTopbar();
   renderToc();
@@ -3272,7 +3445,7 @@ function openRenditionDialog(existing = null) {
               modelSize: sizeSelect.value || existing.modelSize,
               language: langSelect.value,
             });
-            await store.put('books', state.book).catch(() => {});
+            await store.put('books', state.book).catch(writeError);
             renderRenditionButton();
             renderTopbar();
             modal.close();
@@ -3299,7 +3472,7 @@ function openRenditionDialog(existing = null) {
             language: langSelect.value,
             createdAt: Date.now(),
           });
-          await store.put('books', state.book).catch(() => {});
+          await store.put('books', state.book).catch(writeError);
           modal.close();
           await switchRendition(rid);
           toast(`已创建音色版本「${name}」，可以开始生成了`, 'ok');
@@ -3358,8 +3531,25 @@ function renderRenditionButton() {
 function wireGlobal() {
   // 兜底：HTML 与脚本版本不一致时，缺失的元素用占位节点代替，避免整段事件绑定中断
   const q = (sel) => $(sel) || document.createElement('div');
+  q('#btn-read').onclick = () => {
+    const pos = updateReading();
+    state.settings.readOnly = !state.settings.readOnly;
+    if (state.settings.readOnly && player.state === 'playing') player.pause();
+    applyReadingMetrics();
+    if (pos) restorePosition($('#reader-scroll'), state.chapter, pos);
+    updateReading();
+    saveSettings().catch(writeError);
+  };
+  for (const button of $$('button[title]')) if (!button.getAttribute('aria-label')) button.setAttribute('aria-label', button.title);
   q('#btn-import').onclick = openImportModal;
-  q('#btn-settings').onclick = async () => { await loadProfiles(); openSettingsModal(); };
+  q('#btn-settings').onclick = async () => {
+    if (document.body.classList.contains('drawer-open')) {
+      closeDrawer();
+      q('#btn-menu').focus();
+    }
+    await loadProfiles();
+    openSettingsModal();
+  };
   q('#btn-help').onclick = openHelpModal;
   q('#btn-generate-chapter').onclick = () => generateChapter(state.chapter);
   q('#btn-export-chapter').onclick = exportCurrentChapter;
@@ -3479,8 +3669,14 @@ function wireGlobal() {
     updateTimeUI();
     saveProgress();
   });
-  player.addEventListener('time', updateTimeUI);
-  player.addEventListener('state', () => { updatePlayIcon(); });
+  player.addEventListener('time', () => {
+    updateTimeUI();
+    if (player.state === 'playing' && Date.now() - lastSaved > 3000) flushPosition();
+  });
+  player.addEventListener('state', () => {
+    updatePlayIcon();
+    if (player.state === 'paused') saveProgress();
+  });
   player.addEventListener('chapterend', async () => {
     if (state.settings.autoNext) await goNextChapter(true);
     else toast('本章播放完毕');
@@ -3499,7 +3695,9 @@ function wireGlobal() {
   document.addEventListener('keydown', (e) => {
     const tag = e.target?.tagName;
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || e.target?.isContentEditable) return;
-    if ($('.modal-backdrop')) return;
+    if (restoring || $('.modal-backdrop')) return;
+    if (e.target.closest?.('button') && [' ', 'Enter'].includes(e.key)) return;
+    if (state.settings.readOnly && !['ArrowUp','ArrowDown','Escape'].includes(e.key)) return;
     switch (e.key) {
       case ' ': e.preventDefault(); togglePlayback(); break;
       case 'ArrowLeft': e.preventDefault(); player.skip(e.shiftKey ? -60 : -15); break;
@@ -3526,26 +3724,55 @@ function wireGlobal() {
     }
   });
 
-  window.addEventListener('beforeunload', () => { saveProgress(); });
-  document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress(); });
+  $('#reader-scroll').addEventListener('scroll', () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => { updateReading(); saveProgress(); }, 100);
+    if (Date.now() - lastSaved > 3000) flushPosition();
+  }, { passive: true });
+  window.addEventListener('resize', () => { updateReading(); });
+  window.addEventListener('pagehide', flushPosition);
+  window.addEventListener('beforeunload', flushPosition);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushPosition(); });
 }
 
-let saveProgressTimer = null;
+let saveProgressTimer, scrollTimer, lastSaved = 0;
+function writeError(err) {
+  console.error(err);
+  toast('保存失败，请检查存储空间后重试：' + err.message, 'err');
+}
+
+function updateReading() {
+  const { book, chapter } = state;
+  const meter = $('#read-progress');
+  if (!chapter || !book || chapter.bookId !== book.id) return;
+  const pos = position($('#reader-scroll'), book, chapter);
+  const badge = $('.book-item.active .book-reading');
+  if (badge) badge.textContent = '已读 ' + Math.round(pos.fraction * 100) + '%';
+  if (meter) meter.textContent = `章 ${Math.round(pos.ratio * 100)}% · 书 ${Math.round(pos.fraction * 100)}%`;
+  return pos;
+}
+
 function saveProgress() {
   clearTimeout(saveProgressTimer);
-  saveProgressTimer = setTimeout(async () => {
-    if (!state.book || !state.chapter || !player.currentTrack) return;
-    state.book.lastChapterId = state.chapter.id;
-    state.book.lastChunk = player.currentTrack.i;
-    state.book.lastTime = player.currentTime;
-    state.book.updatedAt = Date.now();
-    await store.put('books', state.book).catch(() => {});
-  }, 700);
+  saveProgressTimer = setTimeout(flushPosition, 450);
 }
 
-/* ------------------------------------------------------------------ */
-/* 启动                                                                */
-/* ------------------------------------------------------------------ */
+async function flushPosition() {
+  clearTimeout(scrollTimer);
+  clearTimeout(saveProgressTimer);
+  const { book, chapter } = state;
+  if (restoring || !book || !chapter || chapter.bookId !== book.id || book.lastChapterId !== chapter.id) return;
+  book.reading = updateReading();
+  lastSaved = book.lastReadAt = Date.now();
+  const listItem = state.books.find(b => b.id === book.id);
+  if (listItem) Object.assign(listItem, { reading: book.reading, lastReadAt: lastSaved });
+  if (player.currentTrack && player.chapter?.id === chapter.id && player.renditionId === ridNow()) {
+    book.playback ||= {};
+    const key = ridNow() + ':' + chapter.id;
+    book.playback[key] = { chapterId: chapter.id, chunk: player.currentTrack.i, time: player.currentTime };
+  }
+  await store.savePosition(book).catch(writeError);
+}
 
 async function boot() {
   window.__APP_BOOTED__ = true;
@@ -3570,13 +3797,15 @@ async function boot() {
   updateChapterButtons();
   wireGlobal();
 
-  // 先连服务：即使后面恢复进度出错，状态栏也不会一直停在「检测中」
+  // 网络检测和本地阅读恢复互不阻塞。
   initDrawer();
   hintOfflineAvailability();
-  await loadCapabilities();
-  await refreshBackends().catch(() => {});
-  await refreshHealth({ silent: true }).catch(() => {});
-  loadProfiles().catch(() => {});
+  const services = (async () => {
+    await loadCapabilities();
+    await refreshBackends().catch(() => {});
+    await refreshHealth({ silent: true }).catch(() => {});
+    loadProfiles().catch(() => {});
+  })().catch(err => console.warn('语音检测失败', err));
   setTimeout(() => { refreshBackendProfiles().catch(() => {}); }, 800);
 
   // 恢复上次阅读位置：任何异常都不能阻断启动
@@ -3592,6 +3821,7 @@ async function boot() {
   }
   renderTopbar();
 
+  await services;
   setInterval(() => refreshHealth({ silent: true }), 60000);
 }
 
@@ -3602,12 +3832,7 @@ async function restoreLastSession() {
   const book = state.books.find((b) => b.id === lastBookId);
   if (!book) return;
 
-  await openBook(book, { chunk: Number(book.lastChunk) || 0 });
-
-  const time = Number(book.lastTime);
-  if (Number.isFinite(time) && time > 0 && player.tracks.length) {
-    await player.seek(time);
-  }
+  await openBook(book);
 }
 
 boot().catch((err) => {

@@ -1341,3 +1341,41 @@ body.notes-open #app { grid-template-columns: 300px minmax(0, 1fr) 340px; }
   .gq-del, .mark-del { opacity: .8; }
   .read-body .chunk { padding: 2px 0; }
 }
+
+/* Reading controls */
+.reader-scroll { scroll-behavior: auto; }
+.library-filter { display: grid; grid-template-columns: minmax(0, 1fr) 100px; gap: 6px; margin: 6px 0 12px; }
+.library-filter .input { min-width: 0; width: 100%; font-size: 13px; }
+#read-progress { color: var(--text-dim); white-space: nowrap; font: 12px/1.4 system-ui; font-variant-numeric: tabular-nums; }
+#btn-read[aria-pressed=true] { color: var(--accent); border-color: currentColor; }
+html.no-indent .read-body p, .read-body.verse p { text-indent: 0; }
+html.justify .read-body:not(.verse) p { text-align: justify; }
+body.reading-only { --player-h: 0px; }
+.reading-only :is(#playerbar,#btn-rendition,#chip-voicebox,#btn-generate-chapter,#btn-export-chapter,#btn-more,.offline-banner,.chapter-meta,.voice-count,.toc-pending) { display: none !important; }
+.reading-only .chunk { cursor: text; background: transparent; }
+.reading-only .reader-inner { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (max-width:900px) {
+  .topbar { padding-top: calc(6px + env(safe-area-inset-top)); height: auto; }
+  .topbar > div:has(.topbar-title) { min-width: 48px !important; }
+  .topbar .btn, .modal .btn, .side-tab { min-height: 44px; min-width: 44px; }
+  .modal { max-height: 90dvh; }
+  .modal .row { flex-wrap: wrap; }
+  .modal .field { min-width: 0; }
+  .modal .input { max-width: 100%; }
+  .modal-foot { flex-wrap: wrap; }
+  #read-progress { font-size: 11px; }
+}
+@media (max-width:560px) {
+  .modal .row > .field { flex: 1 0 100%; }
+  .topbar { gap: 5px; }
+  #btn-read { white-space: nowrap; }
+}
+.read-nav { display: none; }
+.reading-only .read-nav { display: flex; justify-content: space-between; margin-top: 2rem; }
+.read-nav button { min-height: 44px; }
+.restore-busy { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 12px; }
+.restore-busy::backdrop { background: rgb(0 0 0 / 40%); }
+@media (max-width:900px) { .read-nav { display: flex; justify-content: space-between; margin-top: 2rem; } }
+.voice-options summary { cursor: pointer; color: var(--text-dim); padding-block: 6px; }
+.voice-options[open] > * + * { margin-top: 12px; }

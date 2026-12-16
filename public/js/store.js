@@ -54,10 +54,49 @@ async function txStore(name, mode = 'readonly') {
   return db.transaction(name, mode).objectStore(name);
 }
 
+function committed(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error('写入已取消'));
+  });
+}
+
+// All reads, deletes and inserts share the same transaction. add() rejects foreign key collisions.
+export async function restoreBooks({ books, chapters, audio }, overwrite = false) {
+  const db = await openDB();
+  const tx = db.transaction(['books', 'chapters', 'audio'], 'readwrite');
+  const done = committed(tx);
+  const insert = () => {
+    try {
+      for (const [name, rows] of Object.entries({ books, chapters, audio })) {
+        for (const row of rows) tx.objectStore(name).add(row);
+      }
+    } catch { tx.abort(); }
+  };
+  if (!overwrite) insert();
+  else {
+    let pending = books.length * 2;
+    for (const book of books) {
+      tx.objectStore('books').delete(book.id);
+      for (const name of ['chapters', 'audio']) {
+        const table = tx.objectStore(name);
+        const req = table.index('bookId').getAllKeys(book.id);
+        req.onsuccess = () => {
+          for (const key of req.result) table.delete(key);
+          if (!--pending) insert();
+        };
+      }
+    }
+  }
+  return done;
+}
+
 export const store = {
   async put(table, value) {
     const s = await txStore(table, 'readwrite');
-    return wait(s.put(value));
+    const req = s.put(value);
+    await committed(s.transaction);
+    return req.result;
   },
   async get(table, key) {
     const s = await txStore(table);
@@ -65,7 +104,8 @@ export const store = {
   },
   async del(table, key) {
     const s = await txStore(table, 'readwrite');
-    return wait(s.delete(key));
+    s.delete(key);
+    await committed(s.transaction);
   },
   async allKeys(table) {
     const st = await txStore(table);
@@ -85,6 +125,18 @@ export const store = {
   },
 
   /* ---- 便捷封装 ---- */
+  async savePosition({ id, lastChapterId, reading, playback, lastReadAt }) {
+    const db = await openDB();
+    const tx = db.transaction('books', 'readwrite');
+    const table = tx.objectStore('books');
+    const req = table.get(id);
+    req.onsuccess = () => {
+      const book = req.result;
+      if (!book || !book.chapterRefs.some(r => r.id === lastChapterId)) return;
+      table.put({ ...book, lastChapterId, reading, playback, lastReadAt });
+    };
+    return committed(tx);
+  },
   async listBooks() {
     const books = await this.all('books');
     return books.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));

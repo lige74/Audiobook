@@ -53,6 +53,8 @@ async function crcOfBlob(blob) {
  * @returns {Promise<Blob>}
  */
 export async function createZip(entries, opts = {}) {
+  if (entries.length >= 65535 || entries.reduce((n, e) => n + (e.data?.size ?? e.data?.byteLength ?? 0) + 1024, 0) >= 0xffffffff)
+    throw new Error('超出 ZIP32 容量，请按单书或纯文字导出');
   const parts = [];
   const central = [];
   let offset = 0;
@@ -113,7 +115,7 @@ export async function createZip(entries, opts = {}) {
 /* 读取                                                                */
 /* ------------------------------------------------------------------ */
 
-export function readZipEntries(buffer) {
+function directory(buffer) {
   const dv = new DataView(buffer);
   const u8 = new Uint8Array(buffer);
   if (u8.length < 22) throw new Error('文件太小，不是有效的 ZIP');
@@ -123,8 +125,23 @@ export function readZipEntries(buffer) {
     if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
   }
   if (eocd < 0) throw new Error('未找到 ZIP 目录结构');
-  const count = dv.getUint16(eocd + 10, true);
-  let off = dv.getUint32(eocd + 16, true);
+  return { count: dv.getUint16(eocd + 10, true), offset: dv.getUint32(eocd + 16, true) };
+}
+
+// Keep the original File as the backing store. Read only the directory and requested entries.
+export async function openBackupZip(file) {
+  if (!file.slice) return readZipEntries(await file.arrayBuffer());
+  const tail = await file.slice(Math.max(0, file.size - 66000)).arrayBuffer();
+  const { offset } = directory(tail);
+  const zip = readZipEntries(await file.slice(offset).arrayBuffer(), offset);
+  return { ...zip, file };
+}
+
+export function readZipEntries(buffer, base = 0) {
+  const dv = new DataView(buffer);
+  const u8 = new Uint8Array(buffer);
+  const { count, offset } = directory(buffer);
+  let off = offset - base;
   const decoder = new TextDecoder('utf-8');
   const entries = new Map();
   for (let k = 0; k < count; k++) {
@@ -136,23 +153,43 @@ export function readZipEntries(buffer) {
     const commentLen = dv.getUint16(off + 32, true);
     const localOff = dv.getUint32(off + 42, true);
     const name = decoder.decode(u8.subarray(off + 46, off + 46 + nameLen));
-    entries.set(name, { name, method, compSize, localOff });
+    if (entries.has(name)) throw new Error('ZIP 文件重名');
+    entries.set(name, { name, method, compSize, localOff,
+      crc: dv.getUint32(off + 16, true), size: dv.getUint32(off + 24, true) });
     off += 46 + nameLen + extraLen + commentLen;
   }
+  if (entries.size !== count) throw new Error('ZIP 目录不完整');
   return { entries, dv, u8 };
 }
 
 export async function readZipEntry(zip, entry) {
-  const { dv, u8 } = zip;
-  const lo = entry.localOff;
+  const { file, u8 } = zip;
+  const offset = entry.localOff;
+  const dv = file ? new DataView(await file.slice(offset, offset + 30).arrayBuffer()) : zip.dv;
+  const lo = file ? 0 : offset;
   if (dv.getUint32(lo, true) !== 0x04034b50) throw new Error('ZIP 局部头损坏');
   const nameLen = dv.getUint16(lo + 26, true);
   const extraLen = dv.getUint16(lo + 28, true);
-  const start = lo + 30 + nameLen + extraLen;
-  const data = u8.subarray(start, start + entry.compSize);
-  if (entry.method === 0) return data;
-  if (entry.method !== 8) throw new Error(`不支持的压缩方式 ${entry.method}`);
-  if (typeof DecompressionStream !== 'function') throw new Error('浏览器不支持解压（需要 DecompressionStream）');
-  const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const start = offset + 30 + nameLen + extraLen;
+  const end = start + entry.compSize;
+  const data = file ? new Uint8Array(await file.slice(start, end).arrayBuffer()) : u8.subarray(start, end);
+  if (data.length !== entry.compSize) throw new Error('ZIP 数据截断');
+  let bytes = data;
+  if (entry.method !== 0) {
+    if (entry.method !== 8 || typeof DecompressionStream !== 'function') throw new Error('无法解压此备份');
+    const reader = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+    bytes = new Uint8Array(entry.size);
+    let at = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (at + value.length > bytes.length) { await reader.cancel(); throw new Error('解压长度超限'); }
+      bytes.set(value, at);
+      at += value.length;
+    }
+    if (at !== bytes.length) throw new Error('解压长度不符');
+  }
+  if (bytes.length !== entry.size || ((crc32Update(0xffffffff, bytes) ^ 0xffffffff) >>> 0) !== entry.crc)
+    throw new Error('ZIP 校验失败：' + entry.name);
+  return bytes;
 }

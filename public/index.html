@@ -6,7 +6,13 @@
   <title>有声书 · 本地朗读与离线语音书生成</title>
   <meta name="description" content="本地有声书阅读器：导入 txt / epub，用 Voicebox 在本机 GPU 上离线合成语音书，断网也能继续听。" />
   <meta name="theme-color" content="#0e1014" />
-  <link rel="stylesheet" href="/css/app.css?v=25" />
+  <script>
+    try {
+      const theme = localStorage.getItem('reader.theme');
+      if (theme) document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="/css/app.css?v=26" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
 </head>
@@ -63,6 +69,8 @@
           <div class="topbar-sub" id="top-sub">导入一本 txt 或 epub 开始</div>
         </div>
         <div class="spacer"></div>
+        <span id="read-progress" title="本章滚动进度及按字数估算的全书进度"></span>
+        <button class="btn" id="btn-read" aria-pressed="false">专注</button>
         <button class="btn" id="btn-rendition" disabled title="音色版本：同一本书可保存多个声音">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
           <span class="btn-label optional">音色</span>
@@ -285,11 +293,28 @@
     })();
   </script>
 
-  <script type="module" src="/js/app.js?v=25"></script>
+  <script type="module" src="/js/app.js?v=26"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
-        navigator.serviceWorker.register('/sw.js').catch(function () {});
+        const root = document.documentElement;
+        root.dataset.offline = '安装中';
+        navigator.serviceWorker.register('/sw.js').then(reg => {
+          function status() {
+            root.dataset.offline = reg.waiting ? '新版待启用，关闭所有阅读器标签后重开'
+              : reg.installing ? '安装中' : reg.active ? '已就绪' : '资源不完整';
+          }
+          function track() {
+            const worker = reg.installing;
+            worker?.addEventListener('statechange', () => {
+              if (worker.state === 'redundant') root.dataset.offline = '更新失败，保留原缓存';
+              else status();
+            });
+            status();
+          }
+          reg.addEventListener('updatefound', track);
+          track();
+        }).catch(() => { root.dataset.offline = '不可用'; });
       });
     }
   </script>
